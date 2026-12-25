@@ -323,6 +323,24 @@ fn session_of(item: &Value) -> Option<CloudSession> {
     })
 }
 
+/// The sessions of one page: `sessions` plus `completeSections`, de-duplicated
+/// by id. Sessions that live in a folder are not in `sessions`; Quick's own
+/// renderer merges `completeSections` (first page only) the same way.
+fn sessions_in(body: &Value) -> Vec<CloudSession> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for key in ["sessions", "completeSections"] {
+        for item in body.get(key).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = session_of(item)
+                && seen.insert(s.id.clone())
+            {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 /// Every session of the account, following `nextCursor` until it runs out.
 /// The API reports neither a total nor a "has more" flag.
 async fn list_all(client: &Client, token: &str, tenant: &str) -> Result<Vec<CloudSession>, CloudError> {
@@ -332,10 +350,8 @@ async fn list_all(client: &Client, token: &str, tenant: &str) -> Result<Vec<Clou
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let body = invoke(client, token, tenant, &page_path(cursor.as_deref()), json!({ "_method": "GET", "limit": PAGE_SIZE }), json!({})).await?;
-        for item in body.get("sessions").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(s) = session_of(item)
-                && ids.insert(s.id.clone())
-            {
+        for s in sessions_in(&body) {
+            if ids.insert(s.id.clone()) {
                 out.push(s);
             }
         }
@@ -429,7 +445,7 @@ pub async fn list_page(account_id: &str, cursor: Option<String>, limit: usize) -
             async move { invoke(client, &token, &tenant, &path, query, json!({})).await }
         })
         .await?;
-    let sessions = body.get("sessions").and_then(Value::as_array).into_iter().flatten().filter_map(session_of).collect();
+    let sessions = sessions_in(&body);
     // a cursor that points back at itself would page forever
     let next_cursor = next_cursor(&body).filter(|c| Some(c.as_str()) != cursor.as_deref());
     Ok(CloudSessionPage { sessions, next_cursor })
@@ -730,6 +746,19 @@ mod tests {
         // a far-future expiry does not save a blob without an access token
         let missing = json!({ "access_token_expiry": 9999999999.0_f64 });
         assert!(needs_refresh(&missing, 1000.0));
+    }
+
+    #[test]
+    fn folder_sessions_come_from_complete_sections_too() {
+        let body = json!({
+            "sessions": [{ "id": "a", "title": "A" }],
+            "completeSections": [
+                { "id": "b", "title": "B", "folder_id": "f1" },
+                { "id": "a", "title": "A" }
+            ]
+        });
+        let got = sessions_in(&body);
+        assert_eq!(got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
     }
 
     /// Reads this machine's active account through the data plane; run with
