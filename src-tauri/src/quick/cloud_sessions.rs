@@ -118,6 +118,14 @@ static AGENT: OnceLock<tokio::sync::Mutex<Option<CachedAgent>>> = OnceLock::new(
 /// Bumped when an account's sign-in changes; a token read under an older
 /// generation is reloaded on its next use.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Events uploaded and planned in the import that is running (0, 0 when idle).
+static IMPORT_DONE: AtomicU64 = AtomicU64::new(0);
+static IMPORT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Progress of the import in flight: (events uploaded, events planned).
+pub fn import_progress() -> (u64, u64) {
+    (IMPORT_DONE.load(Ordering::SeqCst), IMPORT_TOTAL.load(Ordering::SeqCst))
+}
 
 fn cache() -> &'static tokio::sync::Mutex<Option<CachedAgent>> {
     AGENT.get_or_init(|| tokio::sync::Mutex::new(None))
@@ -677,6 +685,7 @@ async fn copy_one(client: &Client, token: &str, tenant: &str, source_id: &str, e
             break;
         }
         uploaded += 1;
+        IMPORT_DONE.fetch_add(1, Ordering::SeqCst);
     }
     if failed.is_none() && uploaded == 0 {
         failed = Some(CloudError::NothingUploaded);
@@ -716,21 +725,40 @@ pub async fn import_to_account(
         sources.push((id.clone(), events));
     }
     drop(source_slot);
+    let total: u64 = sources
+        .iter()
+        .flat_map(|(_, events)| events)
+        .filter(|e| e.get("type").and_then(Value::as_str).is_some_and(|t| !t.is_empty() && t != "session_created"))
+        .count() as u64;
+    IMPORT_DONE.store(0, Ordering::SeqCst);
+    IMPORT_TOTAL.store(total, Ordering::SeqCst);
 
-    let mut target_slot = acquire(target_account).await?;
-    let target = target_slot.as_mut().expect("acquire inserts");
-    let mut imports = Vec::new();
-    for (source_id, events) in sources {
-        match copy_one(&client, &target.access_token, &target.tenant, &source_id, events).await {
-            Ok(done) => imports.push(done),
-            // nothing moved and nothing left over: the plain error says it all
-            Err((e, None)) if imports.is_empty() => return Err(e),
-            Err((e, left_behind)) => {
-                return Err(CloudError::ImportFailed { done: imports.len(), left_behind, detail: e.to_string() });
+    // Take a copy of the target's token and let the cache go before uploading:
+    // an import can run for minutes (hundreds of one-by-one event POSTs), and
+    // holding the cache lock that long blocks every other list/preview call.
+    let (target_token, target_tenant) = {
+        let mut target_slot = acquire(target_account).await?;
+        let target = target_slot.as_mut().expect("acquire inserts");
+        (target.access_token.clone(), target.tenant.clone())
+    };
+    let result = async {
+        let mut imports = Vec::new();
+        for (source_id, events) in sources {
+            match copy_one(&client, &target_token, &target_tenant, &source_id, events).await {
+                Ok(done) => imports.push(done),
+                // nothing moved and nothing left over: the plain error says it all
+                Err((e, None)) if imports.is_empty() => return Err(e),
+                Err((e, left_behind)) => {
+                    return Err(CloudError::ImportFailed { done: imports.len(), left_behind, detail: e.to_string() });
+                }
             }
         }
+        Ok(imports)
     }
-    Ok(imports)
+    .await;
+    IMPORT_DONE.store(0, Ordering::SeqCst);
+    IMPORT_TOTAL.store(0, Ordering::SeqCst);
+    result
 }
 
 #[cfg(test)]
